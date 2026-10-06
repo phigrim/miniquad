@@ -25,6 +25,8 @@ opengl = []
 metal = []
 # Enabling `wgpu` requires Rust 1.87+ (wgpu 29); builds without it retain Rust 1.70 MSRV.
 wgpu = ["dep:wgpu", "dep:pollster", "dep:smallvec", "dep:winit", "dep:arboard"]
+# Feature-gated backend phase counters used by the application hotpath build.
+wgpu-profile = ["wgpu"]
 
 # Optional log-rs like macros implementation
 # disabled by default

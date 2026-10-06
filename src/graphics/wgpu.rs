@@ -8,10 +8,59 @@
 use super::*;
 use ::wgpu::util::DeviceExt;
 use smallvec::SmallVec;
+#[cfg(feature = "wgpu-profile")]
+use std::time::Instant;
 use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
 
 const UNIFORM_ALIGNMENT: usize = 256;
 const INITIAL_UNIFORM_CAPACITY: usize = 256 * 1024;
+
+#[cfg(feature = "wgpu-profile")]
+#[derive(Default)]
+struct WgpuProfile {
+    frames: u64,
+    passes: u64,
+    draws: u64,
+    upload_bytes: u64,
+    surface_ns: u64,
+    upload_ns: u64,
+    encode_ns: u64,
+    pipeline_ns: u64,
+    bind_group_ns: u64,
+    submit_ns: u64,
+    present_ns: u64,
+}
+
+#[cfg(feature = "wgpu-profile")]
+impl WgpuProfile {
+    fn report_frame(&mut self, present_started: Option<Instant>) {
+        if let Some(started) = present_started {
+            self.present_ns = self
+                .present_ns
+                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        self.frames += 1;
+        if self.frames % 300 != 0 {
+            return;
+        }
+        let frames = self.frames as f64;
+        eprintln!(
+            "[WGPUProfile] frames={} passes={:.1}/f draws={:.1}/f upload={:.1}KiB/f surface={:.3}ms encode={:.3}ms pipeline={:.3}ms bind={:.3}ms upload_time={:.3}ms submit={:.3}ms present={:.3}ms",
+            self.frames,
+            self.passes as f64 / frames,
+            self.draws as f64 / frames,
+            self.upload_bytes as f64 / frames / 1024.0,
+            self.surface_ns as f64 / frames / 1_000_000.0,
+            self.encode_ns as f64 / frames / 1_000_000.0,
+            self.pipeline_ns as f64 / frames / 1_000_000.0,
+            self.bind_group_ns as f64 / frames / 1_000_000.0,
+            self.upload_ns as f64 / frames / 1_000_000.0,
+            self.submit_ns as f64 / frames / 1_000_000.0,
+            self.present_ns as f64 / frames / 1_000_000.0,
+        );
+        *self = Self::default();
+    }
+}
 
 #[inline]
 const fn aligned_buffer_size(size: usize) -> usize {
@@ -269,6 +318,7 @@ pub struct WgpuContext {
     scissor: Option<(u32, u32, u32, u32)>,
     frame_encoder: Option<::wgpu::CommandEncoder>,
     staging_belt: ::wgpu::util::StagingBelt,
+    pass_bind_groups: Vec<Arc<::wgpu::BindGroup>>,
     poll_frame: u8,
     // WGPU textures start at zero, which is the nearest possible depth value.
     // The swapchain depth attachment is owned by this backend (unlike an
@@ -287,6 +337,8 @@ pub struct WgpuContext {
     // COPY_BUFFER_ALIGNMENT (4). Index buffers commonly contain an odd number
     // of u16 values, so retain one scratch allocation for the padded tail.
     buffer_upload_scratch: Vec<u8>,
+    #[cfg(feature = "wgpu-profile")]
+    profile: WgpuProfile,
 }
 
 struct WgpuInitialization {
@@ -506,6 +558,7 @@ impl WgpuContext {
             scissor: None,
             frame_encoder: None,
             staging_belt,
+            pass_bind_groups: Vec::with_capacity(64),
             poll_frame: 0,
             default_depth_used_this_frame: false,
             uniform_cpu: Vec::with_capacity(INITIAL_UNIFORM_CAPACITY),
@@ -516,6 +569,8 @@ impl WgpuContext {
             bind_groups: HashMap::new(),
             pending_texture_deletes: Vec::new(),
             buffer_upload_scratch: Vec::new(),
+            #[cfg(feature = "wgpu-profile")]
+            profile: WgpuProfile::default(),
         };
         result.rebuild_default_attachments();
         result
@@ -704,6 +759,8 @@ impl WgpuContext {
         if self.surface_frame.is_some() {
             return true;
         }
+        #[cfg(feature = "wgpu-profile")]
+        let started = Instant::now();
         let status = self.surface.as_ref().unwrap().get_current_texture();
         let frame = match status {
             ::wgpu::CurrentSurfaceTexture::Success(frame)
@@ -735,6 +792,13 @@ impl WgpuContext {
         };
         self.surface_view = Some(frame.texture.create_view(&Default::default()));
         self.surface_frame = Some(frame);
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.surface_ns = self
+                .profile
+                .surface_ns
+                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
         true
     }
 
@@ -1047,8 +1111,18 @@ impl WgpuContext {
     }
 
     fn encode_pass(&mut self, recording: PassRecording, encoder: &mut ::wgpu::CommandEncoder) {
+        #[cfg(feature = "wgpu-profile")]
+        let encode_started = Instant::now();
         if recording.target.is_none() && !self.ensure_surface_frame() {
             return;
+        }
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.passes = self.profile.passes.saturating_add(1);
+            self.profile.draws = self
+                .profile
+                .draws
+                .saturating_add(recording.draws.len() as u64);
         }
         let needs_depth = recording.draws.iter().any(|draw| {
             let params = &self.pipelines[draw.pipeline.0].as_ref().unwrap().params;
@@ -1069,17 +1143,34 @@ impl WgpuContext {
         } else {
             (self.surface_config.width, self.surface_config.height)
         };
+        #[cfg(feature = "wgpu-profile")]
+        let pipeline_started = Instant::now();
         for draw in &recording.draws {
             self.ensure_pipeline(draw.pipeline, key);
         }
-        let groups: Vec<_> = recording
-            .draws
-            .iter()
-            .map(|draw| {
-                let shader = self.pipelines[draw.pipeline.0].as_ref().unwrap().shader;
-                self.bind_group(shader, &draw.images)
-            })
-            .collect();
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.pipeline_ns = self
+                .profile
+                .pipeline_ns
+                .saturating_add(pipeline_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
+        #[cfg(feature = "wgpu-profile")]
+        let bind_started = Instant::now();
+        self.pass_bind_groups.clear();
+        self.pass_bind_groups.reserve(recording.draws.len());
+        for draw in &recording.draws {
+            let shader = self.pipelines[draw.pipeline.0].as_ref().unwrap().shader;
+            let group = self.bind_group(shader, &draw.images);
+            self.pass_bind_groups.push(group);
+        }
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.bind_group_ns = self
+                .profile
+                .bind_group_ns
+                .saturating_add(bind_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
         let (color_views, resolve_views, depth_view): (
             Vec<&::wgpu::TextureView>,
             Vec<Option<&::wgpu::TextureView>>,
@@ -1178,7 +1269,11 @@ impl WgpuContext {
         let mut active_index = None;
         let mut active_viewport = None;
         let mut active_scissor = None;
-        for (draw, group) in recording.draws.into_iter().zip(groups.iter()) {
+        for (draw, group) in recording
+            .draws
+            .into_iter()
+            .zip(self.pass_bind_groups.iter())
+        {
             let pipeline_resource = self.pipelines[draw.pipeline.0].as_ref().unwrap();
             if active_pipeline != Some(draw.pipeline) {
                 pass.set_pipeline(&pipeline_resource.variants[&key]);
@@ -1234,12 +1329,22 @@ impl WgpuContext {
             );
         }
         drop(pass);
+        self.pass_bind_groups.clear();
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.encode_ns = self
+                .profile
+                .encode_ns
+                .saturating_add(encode_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
     }
 
     fn submit_frame_encoder(&mut self) {
         let Some(encoder) = self.frame_encoder.take() else {
             return;
         };
+        #[cfg(feature = "wgpu-profile")]
+        let started = Instant::now();
         if !self.uniform_cpu.is_empty() {
             self.queue
                 .write_buffer(&self.uniform_buffer, 0, &self.uniform_cpu);
@@ -1247,6 +1352,13 @@ impl WgpuContext {
         self.staging_belt.finish();
         self.queue.submit(Some(encoder.finish()));
         self.staging_belt.recall();
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.submit_ns = self
+                .profile
+                .submit_ns
+                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
     }
 
     fn take_frame_encoder(&mut self) -> ::wgpu::CommandEncoder {
@@ -1616,6 +1728,8 @@ impl RenderingBackend for WgpuContext {
         if write_size == 0 {
             return;
         }
+        #[cfg(feature = "wgpu-profile")]
+        let started = Instant::now();
         if write_size != bytes.len() {
             self.buffer_upload_scratch.clear();
             self.buffer_upload_scratch.extend_from_slice(bytes);
@@ -1630,6 +1744,15 @@ impl RenderingBackend for WgpuContext {
         let buffer = self.buffers[id.0].as_ref().unwrap();
         if can_write_direct {
             self.queue.write_buffer(&buffer.raw, 0, upload);
+            #[cfg(feature = "wgpu-profile")]
+            {
+                self.profile.upload_bytes =
+                    self.profile.upload_bytes.saturating_add(write_size as u64);
+                self.profile.upload_ns = self
+                    .profile
+                    .upload_ns
+                    .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
             return;
         }
         let mut staging = self.staging_belt.write_buffer(
@@ -1641,6 +1764,14 @@ impl RenderingBackend for WgpuContext {
         staging.copy_from_slice(upload);
         drop(staging);
         self.frame_encoder = Some(encoder);
+        #[cfg(feature = "wgpu-profile")]
+        {
+            self.profile.upload_bytes = self.profile.upload_bytes.saturating_add(write_size as u64);
+            self.profile.upload_ns = self
+                .profile
+                .upload_ns
+                .saturating_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        }
     }
     fn buffer_size(&mut self, id: BufferId) -> usize {
         self.buffers[id.0].as_ref().unwrap().size
@@ -1733,6 +1864,8 @@ impl RenderingBackend for WgpuContext {
         }
         self.flush_recorded_pass();
         self.submit_frame_encoder();
+        #[cfg(feature = "wgpu-profile")]
+        let present_started = self.surface_frame.as_ref().map(|_| Instant::now());
         if let Some(frame) = self.surface_frame.take() {
             self.surface_view = None;
             frame.present();
@@ -1746,6 +1879,8 @@ impl RenderingBackend for WgpuContext {
         if self.poll_frame == 0 {
             let _ = self.device.poll(::wgpu::PollType::Poll);
         }
+        #[cfg(feature = "wgpu-profile")]
+        self.profile.report_frame(present_started);
         for id in self.pending_texture_deletes.drain(..) {
             if let TextureIdInner::Managed(i) = id.0 {
                 self.textures[i] = None;
