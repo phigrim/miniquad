@@ -538,7 +538,11 @@ where
 {
     #[cfg(all(
         feature = "wgpu",
-        any(target_os = "windows", target_os = "linux", target_os = "macos")
+        any(
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos"
+        )
     ))]
     if conf.platform.prefer_gfx_api == conf::GfxApi::Wgpu {
         native::winit::run(conf, f);

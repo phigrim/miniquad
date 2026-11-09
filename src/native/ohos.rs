@@ -22,6 +22,7 @@ use ohos_xcomponent_sys::{
     OH_NativeXComponent_GetKeyEventCode, OH_NativeXComponent_RegisterKeyEventCallback,
 };
 mod keycodes;
+mod window;
 pub use crate::gl::{self, *};
 use crate::{OHOS_ENV, OHOS_EXPORTS};
 use napi_derive_ohos::napi;
@@ -30,12 +31,14 @@ use napi_ohos::{
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use std::{
-    cell::RefCell,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::mpsc,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
     thread,
 };
+pub(crate) use window::OhosNativeWindow;
+#[cfg(feature = "wgpu")]
+pub(crate) use window::OhosSurfaceSource;
 
 const OPENGTX_MIN_FPS: i32 = 120;
 const OPENGTX_TARGET_FPS: i32 = 144;
@@ -43,6 +46,7 @@ const OPENGTX_MAX_FPS: i32 = 144;
 // This flag is used for debugging and to disable OpenGTX functionality.
 const OPENGTX_DISABLE_FLAG_PATH: &str = "/data/storage/el2/base/disable_opengtx";
 
+static APP_ACTIVE: AtomicBool = AtomicBool::new(true);
 static IS_2IN1_DEVICE: AtomicBool = AtomicBool::new(false);
 static OPENGTX_ENABLED: AtomicBool = AtomicBool::new(true);
 static INTERCEPTOR: AtomicUsize = AtomicUsize::new(0);
@@ -54,14 +58,15 @@ static REQUEST_CALLBACK: OnceLock<
 #[derive(Debug)]
 enum Message {
     SurfaceChanged {
-        window: WindowRaw,
         width: i32,
         height: i32,
     },
     SurfaceCreated {
-        window: WindowRaw,
+        window: Arc<OhosNativeWindow>,
     },
-    SurfaceDestroyed,
+    SurfaceDestroyed {
+        acknowledged: mpsc::SyncSender<()>,
+    },
     Touch {
         phase: TouchPhase,
         touch_id: u64,
@@ -84,17 +89,25 @@ enum Message {
     Request(crate::native::Request),
 }
 
-unsafe impl Send for Message {}
+static MESSAGES_TX: Mutex<Option<mpsc::Sender<Message>>> = Mutex::new(None);
 
-thread_local! {
-    static MESSAGES_TX: RefCell<Option<mpsc::Sender<Message>>> = RefCell::new(None);
+fn send_message(message: Message) -> bool {
+    MESSAGES_TX
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|tx| tx.send(message).is_ok())
 }
 
-fn send_message(message: Message) {
-    MESSAGES_TX.with(|tx| {
-        let mut tx = tx.borrow_mut();
-        tx.as_mut().unwrap().send(message).unwrap();
-    })
+/// ArkTS forwards ability visibility without starting a second native runner.
+#[napi]
+pub fn set_app_active(active: bool) {
+    APP_ACTIVE.store(active, Ordering::Release);
+    send_message(if active {
+        Message::Resume
+    } else {
+        Message::Pause
+    });
 }
 
 fn keycode_to_ime_character(keycode: KeyCode) -> Option<char> {
@@ -118,7 +131,7 @@ struct OpenGtxState {
 }
 
 impl OpenGtxState {
-    fn new(width: i32, height: i32) -> Option<Self> {
+    fn new(width: i32, height: i32, vulkan_support: bool) -> Option<Self> {
         if !is_opengtx_enabled() {
             return None;
         }
@@ -154,7 +167,7 @@ impl OpenGtxState {
                 tid_of("gpu-work-server").unwrap_or(0),
                 0,
             ],
-            vulkan_support: false,
+            vulkan_support,
         };
 
         if let Err(err) = context.set_configuration(&config) {
@@ -241,17 +254,107 @@ fn tid_of(name: &str) -> Option<i32> {
     })
 }
 
-struct MainThreadState {
+struct OpenGlContext {
     libegl: LibEgl,
     egl_display: egl::EGLDisplay,
     egl_config: egl::EGLConfig,
     egl_context: egl::EGLContext,
     surface: egl::EGLSurface,
-    window: WindowRaw,
+    window: Option<Arc<OhosNativeWindow>>,
+    swap_interval: i32,
+}
+
+impl OpenGlContext {
+    unsafe fn new(conf: &crate::conf::Conf, window: Arc<OhosNativeWindow>) -> Self {
+        let mut libegl = LibEgl::try_load().expect("Cannot load LibEGL");
+        let (egl_context, egl_config, egl_display) = crate::native::egl::create_egl_context(
+            &mut libegl,
+            std::ptr::null_mut(),
+            true,
+            conf.sample_count,
+        )
+        .expect("Cannot create EGL context");
+        crate::native::gl::load_gl_funcs(|proc| {
+            let name = std::ffi::CString::new(proc).unwrap();
+            (libegl.eglGetProcAddress)(name.as_ptr() as _)
+        });
+        let mut context = Self {
+            libegl,
+            egl_display,
+            egl_config,
+            egl_context,
+            surface: std::ptr::null_mut(),
+            window: None,
+            swap_interval: conf.platform.swap_interval.unwrap_or(0),
+        };
+        context.update_surface(window);
+        context
+    }
+
+    unsafe fn destroy_surface(&mut self) {
+        if !self.surface.is_null() {
+            (self.libegl.eglMakeCurrent)(
+                self.egl_display,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
+            self.surface = std::ptr::null_mut();
+        }
+        self.window = None;
+    }
+
+    unsafe fn update_surface(&mut self, window: Arc<OhosNativeWindow>) {
+        self.destroy_surface();
+        self.window = Some(window);
+        self.surface = (self.libegl.eglCreateWindowSurface)(
+            self.egl_display,
+            self.egl_config,
+            self.window.as_ref().unwrap().as_ptr() as _,
+            std::ptr::null_mut(),
+        );
+        assert!(
+            !self.surface.is_null(),
+            "Failed to create EGL window surface"
+        );
+        assert_ne!(
+            (self.libegl.eglMakeCurrent)(
+                self.egl_display,
+                self.surface,
+                self.surface,
+                self.egl_context
+            ),
+            0
+        );
+        (self.libegl.eglSwapInterval)(self.egl_display, self.swap_interval);
+    }
+}
+
+impl Drop for OpenGlContext {
+    fn drop(&mut self) {
+        unsafe {
+            self.destroy_surface();
+            (self.libegl.eglDestroyContext)(self.egl_display, self.egl_context);
+            (self.libegl.eglTerminate)(self.egl_display);
+        }
+    }
+}
+
+enum OhosGraphicsContext {
+    OpenGl(OpenGlContext),
+    #[cfg(feature = "wgpu")]
+    Wgpu(Arc<OhosSurfaceSource>),
+}
+
+struct MainThreadState {
+    graphics: OhosGraphicsContext,
     event_handler: Box<dyn EventHandler>,
     quit: bool,
-    fullscreen: bool,
+    active: bool,
     update_requested: bool,
+    surface_sync_requested: bool,
+    pending_surface_destroy_acks: Vec<mpsc::SyncSender<()>>,
     keymods: KeyMods,
     opengtx: Option<OpenGtxState>,
     dumped_threads_after_first_frame: bool,
@@ -261,85 +364,117 @@ struct MainThreadState {
 }
 
 impl MainThreadState {
-    unsafe fn destroy_surface(&mut self) {
-        (self.libegl.eglMakeCurrent)(
-            self.egl_display,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
-        self.surface = std::ptr::null_mut();
+    fn is_wgpu(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if matches!(self.graphics, OhosGraphicsContext::Wgpu(_)) {
+            return true;
+        }
+        false
     }
 
-    unsafe fn update_surface(&mut self, window: WindowRaw) {
-        self.window = window;
-        if !self.surface.is_null() {
-            self.destroy_surface();
+    fn uses_vulkan(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if self.is_wgpu() {
+            return crate::native_display().lock().unwrap().wgpu_backend
+                == crate::conf::WgpuBackend::Vulkan;
         }
-        self.surface = (self.libegl.eglCreateWindowSurface)(
-            self.egl_display,
-            self.egl_config,
-            window.0 as _,
-            std::ptr::null_mut(),
-        );
+        false
+    }
 
-        if self.surface.is_null() {
-            let error = (self.libegl.eglGetError)();
-            hilog_fatal!(format!(
-                "Failed to create EGL window surface, EGL error: {}",
-                error
-            ));
+    fn has_surface(&self) -> bool {
+        match &self.graphics {
+            OhosGraphicsContext::OpenGl(context) => !context.surface.is_null(),
+            #[cfg(feature = "wgpu")]
+            OhosGraphicsContext::Wgpu(source) => source.snapshot().ready,
+        }
+    }
+
+    fn deactivate_opengtx(&mut self) {
+        // Retry on the next visible surface, rather than on every frame if
+        // OpenGTX is unavailable on this device.
+        self.dumped_threads_after_first_frame = false;
+        if let Some(mut opengtx) = self.opengtx.take() {
+            opengtx.deactivate();
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if self.active == active {
             return;
         }
-        let res = (self.libegl.eglMakeCurrent)(
-            self.egl_display,
-            self.surface,
-            self.surface,
-            self.egl_context,
-        );
-
-        if res == 0 {
-            let error = (self.libegl.eglGetError)();
-            hilog_fatal!(format!(
-                "Failed to make EGL context current, EGL error: {}",
-                error
-            ));
+        self.active = active;
+        hilog_info!("OHOS app active: {}", active);
+        #[cfg(feature = "wgpu")]
+        if let OhosGraphicsContext::Wgpu(source) = &self.graphics {
+            source.set_active(active);
+            self.surface_sync_requested = true;
         }
-        (self.libegl.eglSwapInterval)(self.egl_display, 0);
+        self.update_requested = true;
+        if active {
+            self.event_handler.window_restored_event();
+        } else {
+            self.deactivate_opengtx();
+            self.event_handler.window_minimized_event();
+        }
     }
 
     fn process_message(&mut self, msg: Message) {
         match msg {
-            Message::SurfaceCreated { window } => unsafe {
-                self.update_surface(window);
-            },
-            Message::SurfaceDestroyed => unsafe {
-                self.destroy_surface();
-                if let Some(mut opengtx) = self.opengtx.take() {
-                    opengtx.deactivate();
+            Message::SurfaceCreated { window } => {
+                match &mut self.graphics {
+                    OhosGraphicsContext::OpenGl(context) => unsafe {
+                        context.update_surface(window)
+                    },
+                    #[cfg(feature = "wgpu")]
+                    OhosGraphicsContext::Wgpu(source) => {
+                        source.created(window);
+                        self.surface_sync_requested = true;
+                    }
                 }
-            },
-            Message::SurfaceChanged {
-                window: _,
-                width,
-                height,
-            } => {
-                let mut d = crate::native_display().lock().unwrap();
-                d.screen_width = width as _;
-                d.screen_height = height as _;
-                if is_opengtx_enabled() {
+                self.update_requested = true;
+            }
+            Message::SurfaceDestroyed { acknowledged } => {
+                match &mut self.graphics {
+                    OhosGraphicsContext::OpenGl(context) => unsafe {
+                        context.destroy_surface();
+                        let _ = acknowledged.send(());
+                    },
+                    #[cfg(feature = "wgpu")]
+                    OhosGraphicsContext::Wgpu(source) => {
+                        source.destroyed();
+                        self.surface_sync_requested = true;
+                        self.pending_surface_destroy_acks.push(acknowledged);
+                    }
+                }
+                self.deactivate_opengtx();
+            }
+            Message::SurfaceChanged { width, height } => {
+                {
+                    let mut d = crate::native_display().lock().unwrap();
+                    d.screen_width = width.max(1);
+                    d.screen_height = height.max(1);
+                }
+                #[cfg(feature = "wgpu")]
+                if let OhosGraphicsContext::Wgpu(source) = &self.graphics {
+                    source.resized(width, height);
+                    self.surface_sync_requested = true;
+                }
+                self.update_requested = true;
+                if is_opengtx_enabled() && self.active && width > 0 && height > 0 {
+                    let vulkan_support = self.uses_vulkan();
                     match &mut self.opengtx {
                         Some(opengtx) => opengtx.dispatch_scene_info(width, height),
                         None if self.dumped_threads_after_first_frame => {
-                            self.opengtx = OpenGtxState::new(width, height);
+                            self.opengtx = OpenGtxState::new(width, height, vulkan_support);
                         }
                         None => {}
                     }
-                } else if let Some(mut opengtx) = self.opengtx.take() {
-                    opengtx.deactivate();
+                } else {
+                    self.deactivate_opengtx();
                 }
-                self.event_handler.resize_event(width as _, height as _);
+                if width > 0 && height > 0 {
+                    self.event_handler.resize_event(width as _, height as _);
+                }
             }
             Message::Touch {
                 phase,
@@ -385,8 +520,8 @@ impl MainThreadState {
                 }
                 self.event_handler.key_up_event(keycode, self.keymods);
             }
-            Message::Pause => self.event_handler.window_minimized_event(),
-            Message::Resume => self.event_handler.window_restored_event(),
+            Message::Pause => self.set_active(false),
+            Message::Resume => self.set_active(true),
             Message::Destroy => {
                 self.quit = true;
                 self.event_handler.quit_requested_event()
@@ -479,27 +614,49 @@ impl MainThreadState {
     }
 
     fn frame(&mut self) {
-        self.event_handler.update();
-
-        if !self.surface.is_null() {
+        self.update_requested = false;
+        let drawable = self.active && self.has_surface();
+        if drawable {
+            self.event_handler.update();
+        }
+        // A final draw/commit makes WgpuContext observe the missing/inactive
+        // surface before the XComponent callback is allowed to return, matching
+        // the Android runner's destruction handshake. No frame is presented.
+        if drawable || (self.is_wgpu() && self.surface_sync_requested) {
             self.event_handler.draw();
-            unsafe {
+            if drawable {
                 if let Some(opengtx) = &mut self.opengtx {
                     opengtx.dispatch_frame_render_info();
                 }
-                (self.libegl.eglSwapBuffers)(self.egl_display, self.surface);
-            }
-            if !self.dumped_threads_after_first_frame {
-                self.dumped_threads_after_first_frame = true;
-                if is_opengtx_enabled() && self.opengtx.is_none() {
-                    let (width, height) = {
-                        let d = crate::native_display().lock().unwrap();
-                        (d.screen_width, d.screen_height)
-                    };
-                    self.opengtx = OpenGtxState::new(width, height);
+                match &self.graphics {
+                    OhosGraphicsContext::OpenGl(context) => unsafe {
+                        (context.libegl.eglSwapBuffers)(context.egl_display, context.surface);
+                    },
+                    #[cfg(feature = "wgpu")]
+                    OhosGraphicsContext::Wgpu(_) => {}
+                }
+                if !self.dumped_threads_after_first_frame {
+                    self.dumped_threads_after_first_frame = true;
+                    if is_opengtx_enabled() && self.opengtx.is_none() {
+                        let (width, height) = {
+                            let d = crate::native_display().lock().unwrap();
+                            (d.screen_width, d.screen_height)
+                        };
+                        self.opengtx = OpenGtxState::new(width, height, self.uses_vulkan());
+                    }
                 }
             }
+            self.surface_sync_requested = false;
         }
+        for acknowledged in self.pending_surface_destroy_acks.drain(..) {
+            let _ = acknowledged.send(());
+        }
+        let requested = crate::native_display().lock().unwrap().quit_requested;
+        if requested {
+            self.event_handler.quit_requested_event();
+        }
+        let d = crate::native_display().lock().unwrap();
+        self.quit |= d.quit_ordered || d.quit_requested;
     }
 }
 fn register_xcomponent_callbacks(xcomponent: &XComponent) -> napi_ohos::Result<()> {
@@ -559,8 +716,12 @@ pub unsafe extern "C" fn on_dispatch_key_event(
 
     let keycode = keycodes::translate_keycode(code);
     match action {
-        0 => send_message(Message::KeyDown { keycode }),
-        1 => send_message(Message::KeyUp { keycode }),
+        0 => {
+            send_message(Message::KeyDown { keycode });
+        }
+        1 => {
+            send_message(Message::KeyUp { keycode });
+        }
         _ => (),
     }
 }
@@ -602,7 +763,7 @@ where
     });
 
     let tx2 = tx.clone();
-    MESSAGES_TX.with(move |messages_tx| *messages_tx.borrow_mut() = Some(tx2));
+    *MESSAGES_TX.lock().unwrap() = Some(tx2);
     let state_tx = tx.clone();
     thread::spawn(move || {
         //set thread QoS to USER INTERACTIVE
@@ -610,135 +771,158 @@ where
         if let Err(e) = result {
             hilog_error!("failed to set thread Qos, err={:?}", e);
         }
-        let mut libegl = LibEgl::try_load().expect("Cant load LibEGL");
-        // skip all the messages until android will be able to actually open a window
-        //
-        // sometimes before launching an app android will show a permission dialog
-        // it is important to create GL context only after a first SurfaceChanged
-        let window = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceCreated { window }) => {
-                    break 'a window;
+        let mut window = None;
+        let mut width = 0;
+        let mut height = 0;
+        let mut active = APP_ACTIVE.load(Ordering::Acquire);
+        let mut queued_messages = Vec::new();
+        #[cfg(feature = "wgpu")]
+        let surface_source = Arc::new(OhosSurfaceSource::default());
+        #[cfg(feature = "wgpu")]
+        surface_source.set_active(active);
+
+        // Creation and sizing are separate callbacks. Wait without spinning,
+        // acknowledge early destroys, and keep input until a handler exists.
+        loop {
+            let Ok(message) = rx.recv() else {
+                return;
+            };
+            match message {
+                Message::SurfaceCreated { window: created } => {
+                    #[cfg(feature = "wgpu")]
+                    surface_source.created(created.clone());
+                    window = Some(created);
+                    width = 0;
+                    height = 0;
                 }
-                _ => {}
-            }
-        };
-        let (screen_width, screen_height) = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceChanged {
-                    window: _,
-                    width,
-                    height,
-                }) => {
-                    break 'a (width as f32, height as f32);
+                Message::SurfaceChanged {
+                    width: w,
+                    height: h,
+                } => {
+                    width = w.max(0);
+                    height = h.max(0);
+                    #[cfg(feature = "wgpu")]
+                    surface_source.resized(w, h);
                 }
-                _ => {}
+                Message::SurfaceDestroyed { acknowledged } => {
+                    window = None;
+                    width = 0;
+                    height = 0;
+                    #[cfg(feature = "wgpu")]
+                    surface_source.destroyed();
+                    let _ = acknowledged.send(());
+                }
+                Message::Pause | Message::Resume => {
+                    active = matches!(message, Message::Resume);
+                    #[cfg(feature = "wgpu")]
+                    surface_source.set_active(active);
+                }
+                Message::Destroy => return,
+                other => queued_messages.push(other),
             }
-        };
-        let (egl_context, egl_config, egl_display) = crate::native::egl::create_egl_context(
-            &mut libegl,
-            std::ptr::null_mut(), /* EGL_DEFAULT_DISPLAY */
-            true,                 /* force set rgba 8888 for ohos */
-            conf.sample_count,
-        )
-        .expect("Cant create EGL context");
-
-        assert!(!egl_display.is_null());
-        assert!(!egl_config.is_null());
-
-        crate::native::gl::load_gl_funcs(|proc| {
-            let name = std::ffi::CString::new(proc).unwrap();
-            (libegl.eglGetProcAddress)(name.as_ptr() as _)
-        });
-
-        let surface = (libegl.eglCreateWindowSurface)(
-            egl_display,
-            egl_config,
-            window.0 as _,
-            std::ptr::null_mut(),
-        );
-
-        if (libegl.eglMakeCurrent)(egl_display, surface, surface, egl_context) == 0 {
-            panic!();
+            if active && window.is_some() && width > 0 && height > 0 {
+                break;
+            }
         }
-
-        let clipboard = Box::new(OHOSClipboard {});
-
-        crate::set_or_replace_display(NativeDisplayData {
-            high_dpi: conf.high_dpi,
-            blocking_event_loop: conf.platform.blocking_event_loop,
-            ..NativeDisplayData::new(
-                screen_width as _,
-                screen_height as _,
-                requests_tx,
-                clipboard,
-            )
-        });
-        let event_handler = f.0();
+        let window = window.unwrap();
+        let graphics = match conf.platform.prefer_gfx_api {
+            #[cfg(feature = "wgpu")]
+            crate::conf::GfxApi::Wgpu => {
+                drop(window);
+                hilog_info!("OHOS graphics: WGPU {:?}", conf.platform.wgpu_backend);
+                OhosGraphicsContext::Wgpu(surface_source.clone())
+            }
+            crate::conf::GfxApi::OpenGl => {
+                #[cfg(feature = "wgpu")]
+                surface_source.destroyed();
+                OhosGraphicsContext::OpenGl(OpenGlContext::new(&conf, window))
+            }
+        };
+        let mut display =
+            NativeDisplayData::new(width, height, requests_tx, Box::new(OHOSClipboard {}));
+        display.high_dpi = conf.high_dpi;
+        display.blocking_event_loop = conf.platform.blocking_event_loop;
+        display.gfx_api = conf.platform.prefer_gfx_api;
+        display.sample_count = conf.sample_count.max(1) as u32;
+        display.swap_interval = conf.platform.swap_interval;
+        #[cfg(feature = "wgpu")]
+        {
+            display.wgpu_backend = conf.platform.wgpu_backend;
+            display.ohos_surface_source = surface_source;
+        }
+        crate::set_or_replace_display(display);
         let mut s = MainThreadState {
-            libegl,
-            egl_display,
-            egl_config,
-            egl_context,
-            surface,
-            window: WindowRaw(std::ptr::null_mut()),
-            event_handler,
-            opengtx: None,
-            dumped_threads_after_first_frame: false,
-            messages_tx: state_tx,
-            ime: None,
-            ime_enabled: false,
+            graphics,
+            event_handler: f.0(),
             quit: false,
-            fullscreen: conf.fullscreen,
+            active,
             update_requested: true,
+            surface_sync_requested: false,
+            pending_surface_destroy_acks: Vec::new(),
             keymods: KeyMods {
                 shift: false,
                 ctrl: false,
                 alt: false,
                 logo: false,
             },
+            opengtx: None,
+            dumped_threads_after_first_frame: false,
+            messages_tx: state_tx,
+            ime: None,
+            ime_enabled: false,
         };
-
-        unsafe {
-            s.update_surface(window);
-            if s.surface.is_null() {
-                hilog_fatal!("Failed to create initial EGL surface");
-                return;
-            }
+        for message in queued_messages {
+            s.process_message(message);
         }
-
         while !s.quit {
-            // process all the messages from the main thread
-            while let Ok(msg) = rx.try_recv() {
-                s.process_message(msg);
+            if !s.surface_sync_requested
+                && (!s.active
+                    || !s.has_surface()
+                    || (conf.platform.blocking_event_loop && !s.update_requested))
+            {
+                match rx.recv() {
+                    Ok(message) => s.process_message(message),
+                    Err(_) => break,
+                }
             }
-
+            while let Ok(message) = rx.try_recv() {
+                s.process_message(message);
+                if !s.pending_surface_destroy_acks.is_empty() {
+                    break;
+                }
+            }
+            if s.quit {
+                break;
+            }
             s.frame();
-
             thread::yield_now();
         }
-
-        (s.libegl.eglMakeCurrent)(
-            s.egl_display,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        (s.libegl.eglDestroySurface)(s.egl_display, s.surface);
-        (s.libegl.eglDestroyContext)(s.egl_display, s.egl_context);
-        (s.libegl.eglTerminate)(s.egl_display);
+        s.deactivate_opengtx();
+        #[cfg(feature = "wgpu")]
+        if let OhosGraphicsContext::Wgpu(source) = &s.graphics {
+            source.destroyed();
+            // Macroquad keeps its rendering context in global storage, so
+            // dropping EventHandler alone does not release its WGPU surface.
+            s.event_handler.draw();
+        }
+        // Release the handler before acknowledging any destruction which
+        // raced with engine shutdown; the WGPU surface was flushed above.
+        drop(s.event_handler);
+        drop(s.graphics);
+        for acknowledged in s.pending_surface_destroy_acks {
+            let _ = acknowledged.send(());
+        }
     });
 
     xcomponent.on_surface_created(|xcomponent, win: WindowRaw| {
-        send_message(Message::SurfaceCreated { window: win });
+        let window = unsafe { OhosNativeWindow::acquire(win) }.map_err(Error::from_reason)?;
+        send_message(Message::SurfaceCreated {
+            window: Arc::new(window),
+        });
         let sz = xcomponent.size(win)?;
         let width = sz.width as i32;
         let height = sz.height as i32;
-        send_message(Message::SurfaceChanged {
-            window: win,
-            width,
-            height,
-        });
+        send_message(Message::SurfaceChanged { width, height });
         Ok(())
     });
 
@@ -746,16 +930,15 @@ where
         let sz = xcomponent.size(win)?;
         let width = sz.width as i32;
         let height = sz.height as i32;
-        send_message(Message::SurfaceChanged {
-            window: win,
-            width,
-            height,
-        });
+        send_message(Message::SurfaceChanged { width, height });
         Ok(())
     });
 
     xcomponent.on_surface_destroyed(|_xcomponent, _win| {
-        send_message(Message::SurfaceDestroyed);
+        let (acknowledged, finished) = mpsc::sync_channel(0);
+        if send_message(Message::SurfaceDestroyed { acknowledged }) {
+            let _ = finished.recv();
+        }
         Ok(())
     });
     xcomponent.on_touch_event(|_xcomponent, _win, data| {

@@ -9,7 +9,10 @@ pub(crate) struct DroppedFiles {
     pub bytes: Vec<Vec<u8>>,
 }
 
-#[cfg(any(all(target_os = "android", feature = "wgpu"), test))]
+#[cfg(any(
+    all(any(target_os = "android", target_env = "ohos"), feature = "wgpu"),
+    test
+))]
 #[derive(Clone, Debug)]
 pub(crate) struct SurfaceLifecycle<T> {
     pub generation: u64,
@@ -17,9 +20,13 @@ pub(crate) struct SurfaceLifecycle<T> {
     pub width: u32,
     pub height: u32,
     pub ready: bool,
+    active: bool,
 }
 
-#[cfg(any(all(target_os = "android", feature = "wgpu"), test))]
+#[cfg(any(
+    all(any(target_os = "android", target_env = "ohos"), feature = "wgpu"),
+    test
+))]
 impl<T> Default for SurfaceLifecycle<T> {
     fn default() -> Self {
         Self {
@@ -28,28 +35,41 @@ impl<T> Default for SurfaceLifecycle<T> {
             width: 0,
             height: 0,
             ready: false,
+            active: true,
         }
     }
 }
 
-#[cfg(any(all(target_os = "android", feature = "wgpu"), test))]
+#[cfg(any(
+    all(any(target_os = "android", target_env = "ohos"), feature = "wgpu"),
+    test
+))]
 impl<T> SurfaceLifecycle<T> {
     pub fn created(&mut self, target: T) {
         self.generation = self.generation.wrapping_add(1);
         self.target = Some(target);
+        self.width = 0;
+        self.height = 0;
         self.ready = false;
     }
 
     pub fn destroyed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.target = None;
+        self.width = 0;
+        self.height = 0;
         self.ready = false;
     }
 
     pub fn resized(&mut self, width: i32, height: i32) {
         self.width = width.max(0) as u32;
         self.height = height.max(0) as u32;
-        self.ready = self.target.is_some() && width > 0 && height > 0;
+        self.ready = self.active && self.target.is_some() && width > 0 && height > 0;
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+        self.ready = active && self.target.is_some() && self.width > 0 && self.height > 0;
     }
 }
 
@@ -72,6 +92,63 @@ mod surface_lifecycle_tests {
         state.resized(1280, 720);
         assert!(state.ready);
         assert_eq!(state.generation, 1, "resize must not replace the surface");
+    }
+
+    #[test]
+    fn background_keeps_window_but_suppresses_frames_until_resume() {
+        let mut state = SurfaceLifecycle::default();
+        state.created("window");
+        state.resized(1280, 720);
+        let generation = state.generation;
+        state.set_active(false);
+        assert!(!state.ready);
+        assert_eq!(state.target, Some("window"));
+        state.resized(720, 1280);
+        assert!(!state.ready, "a background resize must not resume rendering");
+        state.set_active(true);
+        assert!(state.ready);
+        assert_eq!((state.width, state.height), (720, 1280));
+        assert_eq!(state.generation, generation);
+    }
+
+    #[test]
+    fn recreated_window_needs_its_own_size_even_after_resume() {
+        let mut state = SurfaceLifecycle::default();
+        state.created("old");
+        state.resized(1280, 720);
+        state.set_active(false);
+        state.destroyed();
+        state.created("new");
+        state.set_active(true);
+        assert!(!state.ready, "must not reuse the previous window dimensions");
+        state.resized(720, 1280);
+        assert!(state.ready);
+        assert_eq!(state.target, Some("new"));
+    }
+
+    #[test]
+    fn surface_owner_keeps_window_alive_after_callback_state_is_cleared() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        struct Window(Arc<AtomicUsize>);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut state = SurfaceLifecycle::default();
+        state.created(Arc::new(Window(drops.clone())));
+        state.resized(640, 480);
+        let gpu_window_owner = state.target.as_ref().unwrap().clone();
+        state.destroyed();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(gpu_window_owner);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        state.set_active(true);
+        assert!(!state.ready);
     }
 
     #[test]
@@ -121,6 +198,9 @@ pub(crate) struct NativeDisplayData {
     #[cfg(all(target_os = "android", feature = "wgpu"))]
     pub android_surface_source: std::sync::Arc<crate::native::android::AndroidSurfaceSource>,
 
+    #[cfg(all(target_env = "ohos", feature = "wgpu"))]
+    pub ohos_surface_source: std::sync::Arc<crate::native::ohos::OhosSurfaceSource>,
+
     #[cfg(target_vendor = "apple")]
     pub view: crate::native::apple::frameworks::ObjcId,
     #[cfg(target_os = "ios")]
@@ -160,6 +240,8 @@ impl NativeDisplayData {
             wgpu_backend: crate::conf::WgpuBackend::default(),
             #[cfg(all(target_os = "android", feature = "wgpu"))]
             android_surface_source: std::sync::Arc::default(),
+            #[cfg(all(target_env = "ohos", feature = "wgpu"))]
+            ohos_surface_source: std::sync::Arc::default(),
             #[cfg(target_vendor = "apple")]
             view: std::ptr::null_mut(),
             #[cfg(target_os = "ios")]
@@ -209,7 +291,11 @@ pub mod module;
 
 #[cfg(all(
     feature = "wgpu",
-    any(target_os = "windows", target_os = "linux", target_os = "macos")
+    any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos"
+    )
 ))]
 pub mod winit;
 

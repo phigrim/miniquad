@@ -28,7 +28,20 @@ then GLES. Selecting `WgpuBackend::Vulkan` or `WgpuBackend::Gles` forces that
 backend, and failure does not fall back to Miniquad OpenGL.
 
 Miniquad builds without `wgpu` retain the Rust 1.70 minimum supported version.
-Enabling `wgpu` uses wgpu 29 and requires Rust 1.87 or newer.
+Enabling `wgpu` uses wgpu 30.0.1 and requires Rust 1.87 or newer.
+On OHOS, select `GfxApi::Wgpu` to render into the retained `OHNativeWindow`
+provided by XComponent. `WgpuBackend::Auto` tries Vulkan, then GLES, without
+starting winit. ArkTS calls `setAppActive(boolean)` on visibility changes;
+rendering stops in the background and resumes with a recreated WGPU surface.
+XComponent destruction waits for the renderer to release the surface before
+its native window is released. `GfxApi::OpenGl` remains available.
+The vendored wgpu-hal 30.0.1 patch adds `VK_OHOS_surface` and
+`vkCreateSurfaceOHOS`, so `WgpuBackend::Vulkan` can present to OHOS windows.
+Consumers must select `vendor/wgpu-hal` with a workspace-root
+`[patch.crates-io]` override; Cargo ignores patches in dependency manifests.
+See `vendor/wgpu-hal/PHIGRIM_PATCH.md` for provenance and tests. The application
+has been verified on a MatePad Pro (Maleoon 910) with Vulkan first-frame and
+same-process foreground recovery. Startup logs report the actual backend.
 
 ## Examples
 

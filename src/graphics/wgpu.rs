@@ -143,10 +143,16 @@ struct BindGroupKey {
 
 #[derive(Clone)]
 enum SurfaceTargetOwner {
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos"
+    ))]
     Desktop(Arc<winit::window::Window>),
     #[cfg(target_os = "android")]
     Android(Arc<crate::native::android::AndroidNativeWindow>),
+    #[cfg(target_env = "ohos")]
+    Ohos(Arc<crate::native::ohos::OhosNativeWindow>),
 }
 
 impl SurfaceTargetOwner {
@@ -155,8 +161,14 @@ impl SurfaceTargetOwner {
         instance: &::wgpu::Instance,
     ) -> Result<::wgpu::Surface<'static>, ::wgpu::CreateSurfaceError> {
         match self {
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos"
+            ))]
             Self::Desktop(window) => instance.create_surface(window.clone()),
+            #[cfg(target_env = "ohos")]
+            Self::Ohos(window) => instance.create_surface(window.clone()),
             #[cfg(target_os = "android")]
             Self::Android(window) => instance.create_surface(
                 ::wgpu::SurfaceTarget::from_window_without_display(window.clone()),
@@ -176,6 +188,17 @@ impl ::wgpu::rwh::HasDisplayHandle for AndroidDisplayHandleOwner {
     }
 }
 
+#[cfg(target_env = "ohos")]
+#[derive(Debug)]
+struct OhosDisplayHandleOwner;
+
+#[cfg(target_env = "ohos")]
+impl ::wgpu::rwh::HasDisplayHandle for OhosDisplayHandleOwner {
+    fn display_handle(&self) -> Result<::wgpu::rwh::DisplayHandle<'_>, ::wgpu::rwh::HandleError> {
+        Ok(::wgpu::rwh::DisplayHandle::ohos())
+    }
+}
+
 #[derive(Clone)]
 struct SurfaceSnapshot {
     generation: u64,
@@ -186,16 +209,26 @@ struct SurfaceSnapshot {
 }
 
 enum SurfaceSource {
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos"
+    ))]
     Desktop(Arc<winit::window::Window>),
     #[cfg(target_os = "android")]
     Android(Arc<crate::native::android::AndroidSurfaceSource>),
+    #[cfg(target_env = "ohos")]
+    Ohos(Arc<crate::native::ohos::OhosSurfaceSource>),
 }
 
 impl SurfaceSource {
     fn snapshot(&self) -> SurfaceSnapshot {
         match self {
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            #[cfg(any(
+                target_os = "windows",
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos"
+            ))]
             Self::Desktop(window) => {
                 let size = window.inner_size();
                 SurfaceSnapshot {
@@ -204,6 +237,17 @@ impl SurfaceSource {
                     width: size.width.max(1),
                     height: size.height.max(1),
                     ready: true,
+                }
+            }
+            #[cfg(target_env = "ohos")]
+            Self::Ohos(source) => {
+                let snapshot = source.snapshot();
+                SurfaceSnapshot {
+                    generation: snapshot.generation,
+                    target: snapshot.target.map(SurfaceTargetOwner::Ohos),
+                    width: snapshot.width,
+                    height: snapshot.height,
+                    ready: snapshot.ready,
                 }
             }
             #[cfg(target_os = "android")]
@@ -240,13 +284,14 @@ enum BackendPlatform {
     Linux,
     Macos,
     Android,
+    Ohos,
 }
 
 #[cfg(target_os = "windows")]
 fn backend_platform() -> BackendPlatform {
     BackendPlatform::Windows
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn backend_platform() -> BackendPlatform {
     BackendPlatform::Linux
 }
@@ -257,6 +302,11 @@ fn backend_platform() -> BackendPlatform {
 #[cfg(target_os = "android")]
 fn backend_platform() -> BackendPlatform {
     BackendPlatform::Android
+}
+
+#[cfg(target_env = "ohos")]
+fn backend_platform() -> BackendPlatform {
+    BackendPlatform::Ohos
 }
 
 fn backend_candidates(
@@ -273,7 +323,7 @@ fn backend_candidates(
             ],
             BackendPlatform::Linux => vec![(::wgpu::Backends::VULKAN, "Vulkan")],
             BackendPlatform::Macos => vec![(::wgpu::Backends::METAL, "Metal")],
-            BackendPlatform::Android => vec![
+            BackendPlatform::Android | BackendPlatform::Ohos => vec![
                 (::wgpu::Backends::VULKAN, "Vulkan"),
                 (::wgpu::Backends::GL, "GLES"),
             ],
@@ -290,6 +340,8 @@ pub struct WgpuContext {
     adapter: ::wgpu::Adapter,
     surface_source: SurfaceSource,
     surface_generation: u64,
+    #[cfg(target_env = "ohos")]
+    surface_presented: bool,
     surface: Option<::wgpu::Surface<'static>>,
     device: ::wgpu::Device,
     queue: ::wgpu::Queue,
@@ -363,7 +415,11 @@ fn wgpu_adapter_for_target(
         let mut descriptor = ::wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
             AndroidDisplayHandleOwner,
         ));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_env = "ohos")]
+        let mut descriptor = ::wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+            OhosDisplayHandleOwner,
+        ));
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         let mut descriptor = ::wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = backends;
         let instance = ::wgpu::Instance::new(descriptor);
@@ -379,6 +435,7 @@ fn wgpu_adapter_for_target(
                 power_preference: ::wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
             })) {
                 Ok(adapter) => adapter,
                 Err(error) => {
@@ -413,6 +470,18 @@ fn wgpu_adapter_for_target(
         if let Some(error) = pollster::block_on(error_scope.pop()) {
             failures.push(format!("{name}: surface configuration failed: {error}"));
             continue;
+        }
+        #[cfg(target_env = "ohos")]
+        {
+            let info = adapter.get_info();
+            crate::native_display().lock().unwrap().wgpu_backend = match info.backend {
+                ::wgpu::Backend::Vulkan => crate::conf::WgpuBackend::Vulkan,
+                ::wgpu::Backend::Gl => crate::conf::WgpuBackend::Gles,
+                _ => requested,
+            };
+            ohos_hilog_binding::info(format!(
+                "[WGPU] OHOS initialized {:?}: {}", info.backend, info.name,
+            ));
         }
         return Ok(WgpuInitialization {
             instance,
@@ -477,6 +546,7 @@ fn surface_configuration(
     Ok(::wgpu::SurfaceConfiguration {
         usage: ::wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
+        color_space: ::wgpu::SurfaceColorSpace::Auto,
         width: size.0.max(1),
         height: size.1.max(1),
         present_mode,
@@ -492,14 +562,16 @@ impl WgpuContext {
             let display = crate::native_display().lock().unwrap();
             #[cfg(target_os = "android")]
             let source = SurfaceSource::Android(display.android_surface_source.clone());
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_env = "ohos")]
+            let source = SurfaceSource::Ohos(display.ohos_surface_source.clone());
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             let source = SurfaceSource::Desktop(crate::native::winit::window());
             (source, display.wgpu_backend, display.swap_interval)
         };
         let initial_snapshot = surface_source.snapshot();
         assert!(
             initial_snapshot.ready,
-            "WGPU backend initialized before an Android Surface became ready"
+            "WGPU backend initialized before its native surface became ready"
         );
         let target = initial_snapshot
             .target
@@ -532,6 +604,8 @@ impl WgpuContext {
             adapter,
             surface_source,
             surface_generation: initial_snapshot.generation,
+            #[cfg(target_env = "ohos")]
+            surface_presented: false,
             surface: Some(surface),
             device,
             queue,
@@ -695,12 +769,29 @@ impl WgpuContext {
     }
 
     fn drop_surface(&mut self, generation: u64) {
+        #[cfg(target_env = "ohos")]
+        let had_surface = self.surface.is_some();
         // SurfaceTexture must go before Surface; Surface owns the native window
-        // handle source and releases its ANativeWindow reference on drop.
+        // handle source and releases its native window reference on drop.
         self.surface_view = None;
         self.surface_frame = None;
+        #[cfg(target_env = "ohos")]
+        if self.surface.is_some() {
+            // XComponent waits for the render thread before releasing its window.
+            // Finish GPU work before its destruction callback is acknowledged.
+            let _ = self.device.poll(::wgpu::PollType::wait_indefinitely());
+        }
         self.surface = None;
         self.surface_generation = generation;
+        #[cfg(target_env = "ohos")]
+        {
+            self.surface_presented = false;
+            if had_surface {
+                ohos_hilog_binding::info(format!(
+                    "[WGPU] OHOS surface released; generation={generation}",
+                ));
+            }
+        }
     }
 
     fn sync_surface_source(&mut self) -> bool {
@@ -732,6 +823,11 @@ impl WgpuContext {
             self.surface_config = config;
             self.surface_generation = snapshot.generation;
             self.rebuild_default_attachments();
+            #[cfg(target_env = "ohos")]
+            ohos_hilog_binding::info(format!(
+                "[WGPU] OHOS surface recreated; generation={} size={}x{}",
+                snapshot.generation, snapshot.width, snapshot.height,
+            ));
         } else if (snapshot.width, snapshot.height)
             != (self.surface_config.width, self.surface_config.height)
         {
@@ -748,6 +844,13 @@ impl WgpuContext {
             surface.configure(&self.device, &config);
             self.surface_config = config;
             self.rebuild_default_attachments();
+            #[cfg(target_env = "ohos")]
+            {
+                self.surface_presented = false;
+                ohos_hilog_binding::info(format!(
+                    "[WGPU] OHOS surface resized; size={}x{}", snapshot.width, snapshot.height,
+                ));
+            }
         }
         true
     }
@@ -997,18 +1100,20 @@ impl WgpuContext {
             .buffers
             .iter()
             .enumerate()
-            .map(|(index, layout)| ::wgpu::VertexBufferLayout {
-                array_stride: if layout.stride == 0 {
-                    offsets[index]
-                } else {
-                    layout.stride as u64
-                },
-                step_mode: if layout.step_func == VertexStep::PerInstance {
-                    ::wgpu::VertexStepMode::Instance
-                } else {
-                    ::wgpu::VertexStepMode::Vertex
-                },
-                attributes: attribute_storage[index].as_slice(),
+            .map(|(index, layout)| {
+                Some(::wgpu::VertexBufferLayout {
+                    array_stride: if layout.stride == 0 {
+                        offsets[index]
+                    } else {
+                        layout.stride as u64
+                    },
+                    step_mode: if layout.step_func == VertexStep::PerInstance {
+                        ::wgpu::VertexStepMode::Instance
+                    } else {
+                        ::wgpu::VertexStepMode::Vertex
+                    },
+                    attributes: attribute_storage[index].as_slice(),
+                })
             })
             .collect();
         let blend = |state: BlendState| ::wgpu::BlendComponent {
@@ -1868,7 +1973,15 @@ impl RenderingBackend for WgpuContext {
         let present_started = self.surface_frame.as_ref().map(|_| Instant::now());
         if let Some(frame) = self.surface_frame.take() {
             self.surface_view = None;
-            frame.present();
+            self.queue.present(frame);
+            #[cfg(target_env = "ohos")]
+            if !self.surface_presented {
+                self.surface_presented = true;
+                ohos_hilog_binding::info(format!(
+                    "[WGPU] OHOS first frame presented; generation={} size={}x{}",
+                    self.surface_generation, self.surface_config.width, self.surface_config.height,
+                ));
+            }
         }
         self.default_depth_used_this_frame = false;
         self.uniform_cpu.clear();
@@ -2039,7 +2152,9 @@ impl WgpuContext {
         });
         let _ = self.device.poll(::wgpu::PollType::wait_indefinitely());
         done_rx.recv().unwrap().unwrap();
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .expect("failed to access mapped readback buffer");
         for (y, dst) in bytes.chunks_mut(row as usize).enumerate() {
             let start = y * padded as usize;
             dst.copy_from_slice(&mapped[start..start + row as usize]);
@@ -2070,6 +2185,25 @@ mod tests {
                 (::wgpu::Backends::VULKAN, "Vulkan"),
                 (::wgpu::Backends::GL, "GLES"),
             ]
+        );
+    }
+
+    #[test]
+    fn ohos_auto_tries_vulkan_before_gles() {
+        assert_eq!(
+            backend_candidates(WgpuBackend::Auto, BackendPlatform::Ohos),
+            vec![
+                (::wgpu::Backends::VULKAN, "Vulkan"),
+                (::wgpu::Backends::GL, "GLES"),
+            ],
+        );
+        assert_eq!(
+            backend_candidates(WgpuBackend::Vulkan, BackendPlatform::Ohos),
+            vec![(::wgpu::Backends::VULKAN, "Vulkan")],
+        );
+        assert_eq!(
+            backend_candidates(WgpuBackend::Gles, BackendPlatform::Ohos),
+            vec![(::wgpu::Backends::GL, "GLES")],
         );
     }
 

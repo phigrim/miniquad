@@ -100,8 +100,8 @@ pub enum GfxApi {
 /// Selects the native API used by the WGPU backend.
 ///
 /// `Auto` tries the platform's preferred native backends in a deterministic
-/// order. On Android it tries Vulkan first and GLES second. On Windows it tries
-/// Vulkan first and DX12 second.
+/// order. On Android and OHOS it tries Vulkan first and GLES second.
+/// On Windows it tries Vulkan first and DX12 second.
 #[cfg(feature = "wgpu")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WgpuBackend {
