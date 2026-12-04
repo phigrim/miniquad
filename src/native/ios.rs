@@ -111,10 +111,11 @@ fn dispatch_message(payload: &mut IosDisplay, msg: Message) {
             touch_id,
             x,
             y,
+            time,
         } => {
             payload.state.lock().unwrap().update_requested = true;
             if let Some(ref mut event_handler) = payload.event_handler {
-                event_handler.touch_event(phase, touch_id, x, y, 0.0);
+                event_handler.touch_event(phase, touch_id, x, y, time);
             }
         }
         Message::Character { character } => {
@@ -209,6 +210,7 @@ enum Message {
         touch_id: u64,
         x: f32,
         y: f32,
+        time: f64,
     },
     Character {
         character: u32,
@@ -324,53 +326,68 @@ fn send_message(message: Message) {
 pub fn define_glk_or_mtk_view(superclass: &Class) -> *const Class {
     let mut decl = ClassDecl::new("QuadView", superclass).unwrap();
 
-    fn on_touch(this: &Object, event: ObjcId, phase: TouchPhase) {
+    fn on_touch(this: &Object, touches: ObjcId, event: ObjcId, phase: TouchPhase) {
         unsafe {
-            let enumerator: ObjcId = msg_send![event, allTouches];
-            let size: u64 = msg_send![enumerator, count];
-            let enumerator: ObjcId = msg_send![enumerator, objectEnumerator];
-
-            for _ in 0..size {
-                let ios_touch: ObjcId = msg_send![enumerator, nextObject];
-                // Use the UITouch pointer as a stable ID instead of loop index
-                let touch_id = ios_touch as u64;
-                let mut ios_pos: NSPoint = msg_send![ios_touch, locationInView: this];
-
-                if native_display().lock().unwrap().high_dpi {
-                    let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
-                    let scale: f64 = msg_send![main_screen, scale];
-
-                    ios_pos.x *= scale;
-                    ios_pos.y *= scale;
-                } else {
-                    let content_scale_factor: f64 = msg_send![this, contentScaleFactor];
-                    ios_pos.x *= content_scale_factor;
-                    ios_pos.y *= content_scale_factor;
+            let scale: f64 = if native_display().lock().unwrap().high_dpi {
+                let main_screen: ObjcId = msg_send![class!(UIScreen), mainScreen];
+                msg_send![main_screen, scale]
+            } else {
+                msg_send![this, contentScaleFactor]
+            };
+            let count: usize = msg_send![touches, count];
+            let enumerator: ObjcId = msg_send![touches, objectEnumerator];
+            let mut samples = Vec::with_capacity(count);
+            for _ in 0..count {
+                let touch: ObjcId = msg_send![enumerator, nextObject];
+                // Coalesced UITouch objects describe the same physical contact.
+                let touch_id = touch as u64;
+                let current_time: f64 = msg_send![touch, timestamp];
+                if phase == TouchPhase::Moved && !event.is_null() {
+                    let history: ObjcId = msg_send![event, coalescedTouchesForTouch: touch];
+                    if !history.is_null() {
+                        let count: usize = msg_send![history, count];
+                        let mut previous_time = f64::NEG_INFINITY;
+                        for index in 0..count {
+                            let sample: ObjcId = msg_send![history, objectAtIndex: index];
+                            let time: f64 = msg_send![sample, timestamp];
+                            // UIKit includes the current sample in this array.
+                            if time > previous_time && time < current_time {
+                                let pos: NSPoint = msg_send![sample, locationInView: this];
+                                samples.push((time, touch_id, pos));
+                                previous_time = time;
+                            }
+                        }
+                    }
                 }
-
+                let pos: NSPoint = msg_send![touch, locationInView: this];
+                samples.push((current_time, touch_id, pos));
+            }
+            samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for (time, touch_id, pos) in samples {
                 send_message(Message::Touch {
                     phase,
                     touch_id,
-                    x: ios_pos.x as f32,
-                    y: ios_pos.y as f32,
+                    x: (pos.x * scale) as f32,
+                    y: (pos.y * scale) as f32,
+                    time,
                 });
             }
         }
     }
-    extern "C" fn touches_began(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Started);
+    extern "C" fn touches_began(this: &Object, _: Sel, touches: ObjcId, event: ObjcId) {
+        on_touch(this, touches, event, TouchPhase::Started);
     }
 
-    extern "C" fn touches_moved(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Moved);
+    extern "C" fn touches_moved(this: &Object, _: Sel, touches: ObjcId, event: ObjcId) {
+        on_touch(this, touches, event, TouchPhase::Moved);
     }
 
-    extern "C" fn touches_ended(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Ended);
+    extern "C" fn touches_ended(this: &Object, _: Sel, touches: ObjcId, event: ObjcId) {
+        on_touch(this, touches, event, TouchPhase::Ended);
     }
 
-    extern "C" fn touches_canceled(this: &Object, _: Sel, _: ObjcId, event: ObjcId) {
-        on_touch(this, event, TouchPhase::Cancelled);
+    extern "C" fn touches_canceled(this: &Object, _: Sel, touches: ObjcId, event: ObjcId) {
+        on_touch(this, touches, event, TouchPhase::Cancelled);
     }
 
     extern "C" fn process_message(this: &Object, _: Sel, _: ObjcId) {
